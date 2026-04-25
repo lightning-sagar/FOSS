@@ -1,0 +1,112 @@
+# Headless service gives the Elasticsearch StatefulSet stable DNS names.
+apiVersion: v1
+kind: Service
+metadata:
+  name: elasticsearch-headless
+  namespace: logging
+  labels:
+    app: elasticsearch
+spec:
+  clusterIP: None
+  selector:
+    app: elasticsearch
+  ports:
+    - name: http
+      port: 9200
+      targetPort: 9200
+    - name: transport
+      port: 9300
+      targetPort: 9300
+---
+# Client-facing service for Logstash and Kibana.
+apiVersion: v1
+kind: Service
+metadata:
+  name: elasticsearch
+  namespace: logging
+  labels:
+    app: elasticsearch
+spec:
+  selector:
+    app: elasticsearch
+  ports:
+    - name: http
+      port: 9200
+      targetPort: 9200
+---
+# Two Elasticsearch pods form a small cluster suitable for a kind demo.
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: elasticsearch
+  namespace: logging
+  labels:
+    app: elasticsearch
+spec:
+  serviceName: elasticsearch-headless
+  replicas: 2
+  podManagementPolicy: Parallel
+  selector:
+    matchLabels:
+      app: elasticsearch
+  template:
+    metadata:
+      labels:
+        app: elasticsearch
+    spec:
+      securityContext:
+        fsGroup: 1000
+      containers:
+        - name: elasticsearch
+          image: docker.elastic.co/elasticsearch/elasticsearch:8.5.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 9200
+              name: http
+            - containerPort: 9300
+              name: transport
+          env:
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: ES_JAVA_OPTS
+              value: "-Xms512m -Xmx512m"
+          command:
+            - /bin/bash
+            - -ec
+          args:
+            - >
+              exec /usr/local/bin/docker-entrypoint.sh eswrapper
+              -Ecluster.name=logging-es
+              -Enode.name=${POD_NAME}
+              -Enetwork.host=0.0.0.0
+              -Ediscovery.seed_hosts=elasticsearch-0.elasticsearch-headless.logging.svc.cluster.local,elasticsearch-1.elasticsearch-headless.logging.svc.cluster.local
+              -Ecluster.initial_master_nodes=elasticsearch-0,elasticsearch-1
+              -Expack.security.enabled=false
+              -Expack.security.http.ssl.enabled=false
+              -Expack.security.transport.ssl.enabled=false
+              -Enode.store.allow_mmap=false
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              cpu: "1"
+              memory: 1500Mi
+          volumeMounts:
+            - name: es-data
+              mountPath: /usr/share/elasticsearch/data
+          readinessProbe:
+            tcpSocket:
+              port: 9200
+            initialDelaySeconds: 40
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket:
+              port: 9200
+            initialDelaySeconds: 80
+            periodSeconds: 20
+      volumes:
+        - name: es-data
+          emptyDir: {}

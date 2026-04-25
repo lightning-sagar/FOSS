@@ -1,0 +1,104 @@
+# The pipeline ConfigMap keeps Kafka input and Elasticsearch output separate
+# from the container image so the deployment remains reproducible.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: logstash-pipeline
+  namespace: logging
+data:
+  logstash.conf: |
+    input {
+      kafka {
+        bootstrap_servers => "kafka:9092"
+        topics => ["app-logs"]
+        group_id => "logstash"
+        auto_offset_reset => "earliest"
+        consumer_threads => 1
+        codec => json
+      }
+    }
+
+    filter {
+      ruby {
+        init => "require 'digest'"
+        code => "
+          payload = event.get('message') || event.to_json
+          hash = payload
+          500.times { hash = Digest::SHA256.hexdigest(hash) }
+          event.set('message_hash', hash)
+        "
+      }
+      mutate {
+        add_field => { "pipeline" => "kafka-to-elasticsearch" }
+      }
+    }
+
+    output {
+      elasticsearch {
+        hosts => ["http://elasticsearch:9200"]
+        index => "kafka-logs-%{+YYYY.MM.dd}"
+      }
+      stdout {
+        codec => rubydebug
+      }
+    }
+---
+# Optional service exposes the Logstash monitoring API on port 9600.
+apiVersion: v1
+kind: Service
+metadata:
+  name: logstash
+  namespace: logging
+  labels:
+    app: logstash
+spec:
+  selector:
+    app: logstash
+  ports:
+    - name: api
+      port: 9600
+      targetPort: 9600
+---
+# Logstash starts with one replica, and HPA expands it under CPU pressure.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: logstash
+  namespace: logging
+  labels:
+    app: logstash
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: logstash
+  template:
+    metadata:
+      labels:
+        app: logstash
+    spec:
+      containers:
+        - name: logstash
+          image: docker.elastic.co/logstash/logstash:8.5.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 9600
+              name: api
+          env:
+            - name: LS_JAVA_OPTS
+              value: "-Xms256m -Xmx256m"
+          resources:
+            requests:
+              cpu: 200m
+              memory: 512Mi
+            limits:
+              cpu: "2"
+              memory: 1Gi
+          volumeMounts:
+            - name: pipeline
+              mountPath: /usr/share/logstash/pipeline/logstash.conf
+              subPath: logstash.conf
+      volumes:
+        - name: pipeline
+          configMap:
+            name: logstash-pipeline
